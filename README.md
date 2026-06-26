@@ -1,4 +1,4 @@
-Self-Balancing Robot and Control Systems
+Self-Balancing Robot Control Systems
 
 ## Overview
 This workspace contains a complete set of laboratory experiments centered on an ESP32-based self-balancing robot. The project progresses from sensor calibration and controller implementation to real-time PID tuning, light-based navigation, and MATLAB-based model validation.

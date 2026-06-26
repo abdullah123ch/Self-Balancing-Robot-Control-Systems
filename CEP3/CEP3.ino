@@ -1,0 +1,308 @@
+// ================================================================
+// Self-Balancing Robot WITH Live Web Tuning Center
+// ESP32 + MPU6050 + L298N
+// Updated for Native WebServer.h & ESP32 Arduino Core v3.x API
+// ================================================================
+
+#include <Wire.h>
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+
+// ---- WiFi Credentials ----
+const char* ssid     = "Robot_Tuner_AP";
+const char* password = "Password123";
+
+// ---- Hardware Pins ----
+#define PIN_IN1   25
+#define PIN_IN2   26
+#define PIN_IN3   27
+#define PIN_IN4   14
+#define PIN_ENA   33
+#define PIN_ENB   12
+
+// ---- MPU6050 Configuration ----
+const uint8_t MPU_ADDR = 0x68;
+#define GYRO_SENS   131.0f
+#define ACCEL_SENS  16384.0f
+#define ALPHA       0.98f
+
+// ================================================================
+// LIVE TUNABLE PARAMETERS (volatile for memory sync safety)
+// ================================================================
+volatile float Kp            = 23.0f;
+volatile float Ki            =  0.05f;
+volatile float Kd            = 1.1f;
+volatile float BASE_SETPOINT = -2.3f;
+
+// ---- Safety Limits ----
+#define FALL_ANGLE  35.0f
+#define MAX_PWM     223
+
+// ---- State Variables ----
+float         angle      = 0.0f;
+float         gyroOffset = 0.0f;
+float         errorSum   = 0.0f;
+float         lastError  = 0.0f;
+bool          fallen     = false;
+unsigned long lastTime   = 0;
+
+WebServer server(80);
+
+// ================================================================
+// HTML / JS Dashboard Webpage
+// ================================================================
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+    <title>ESP32 PID Live Tuner</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body  { font-family:Arial,sans-serif; text-align:center;
+                margin:0; padding:20px; background:#1e1e24; color:#f5f5f5; }
+        h1    { color:#00adb5; }
+        .container { max-width:500px; margin:auto; background:#2a2a35;
+                     padding:20px; border-radius:10px; }
+        .slider-group { margin:25px 0; text-align:left; }
+        label { font-weight:bold; display:block; margin-bottom:5px; }
+        input[type=range] { width:100%; }
+        .value-display { float:right; color:#00adb5;
+                         background:#393e46; padding:2px 8px;
+                         border-radius:4px; }
+    </style>
+</head>
+<body>
+    <h1>Robot Live Tuner</h1>
+    <div class="container">
+        <div class="slider-group">
+            <label>Kp (Proportional)
+                <span id="kp_val" class="value-display">15.0</span></label>
+            <input type="range" id="kp" min="0" max="100" step="0.1"
+                   value="15.0" oninput="updateParam('kp', this.value)">
+        </div>
+        <div class="slider-group">
+            <label>Ki (Integral)
+                <span id="ki_val" class="value-display">0.01</span></label>
+            <input type="range" id="ki" min="0" max="2" step="0.001"
+                   value="0.01" oninput="updateParam('ki', this.value)">
+        </div>
+        <div class="slider-group">
+            <label>Kd (Derivative)
+                <span id="kd_val" class="value-display">10.0</span></label>
+            <input type="range" id="kd" min="0" max="50" step="0.1"
+                   value="10.0" oninput="updateParam('kd', this.value)">
+        </div>
+        <div class="slider-group">
+            <label>Bias (Base Setpoint)
+                <span id="bias_val" class="value-display">-2.3</span></label>
+            <input type="range" id="bias" min="-10" max="10" step="0.05"
+                   value="-2.3" oninput="updateParam('bias', this.value)">
+        </div>
+    </div>
+    <script>
+        function updateParam(param, value) {
+            document.getElementById(param + '_val').innerText = value;
+            fetch(`/update?${param}=${value}`).catch(e => console.log(e));
+        }
+    </script>
+</body>
+</html>
+)rawliteral";
+
+// ================================================================
+// Web Server Route Handlers
+// ================================================================
+void handleRoot() {
+    server.send_P(200, "text/html", index_html);
+}
+
+void handleUpdate() {
+    bool changed = false;
+    if (server.hasArg("kp"))   { Kp = server.arg("kp").toFloat();           changed = true; }
+    if (server.hasArg("ki"))   { Ki = server.arg("ki").toFloat();           changed = true; }
+    if (server.hasArg("kd"))   { Kd = server.arg("kd").toFloat();           changed = true; }
+    if (server.hasArg("bias")) { BASE_SETPOINT = server.arg("bias").toFloat(); changed = true; }
+    if (changed)
+        Serial.printf("[WEB UPDATE] Kp:%.2f Ki:%.4f Kd:%.2f Bias:%.2f\n",
+                      Kp, Ki, Kd, BASE_SETPOINT);
+    server.send(200, "text/plain", "OK");
+}
+
+// ================================================================
+// MPU6050 Low-Level Interface
+// ================================================================
+void mpuWrite(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(reg); Wire.write(val);
+    Wire.endTransmission(true);
+}
+
+void mpuInit() {
+    mpuWrite(0x6B, 0x00);   delay(100);   // Wake MPU6050
+    mpuWrite(0x1B, 0x00);                 // Gyro  FS = +/-250 dps
+    mpuWrite(0x1C, 0x00);                 // Accel FS = +/-2 g
+    mpuWrite(0x1A, 0x03);   delay(100);   // DLPF  ~42 Hz
+}
+
+void mpuRead(int16_t &ax, int16_t &ay, int16_t &az,
+             int16_t &gx, int16_t &gy, int16_t &gz) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(0x3B);
+    Wire.endTransmission(false);
+    Wire.requestFrom((uint8_t)MPU_ADDR, (size_t)14, true);
+    ax = (Wire.read()<<8)|Wire.read();
+    ay = (Wire.read()<<8)|Wire.read();
+    az = (Wire.read()<<8)|Wire.read();
+    Wire.read(); Wire.read();             // Skip temperature
+    gx = (Wire.read()<<8)|Wire.read();
+    gy = (Wire.read()<<8)|Wire.read();
+    gz = (Wire.read()<<8)|Wire.read();
+}
+
+void calibrateGyro() {
+    Serial.println("Calibrating gyro — keep robot STILL...");
+    long sum = 0;
+    int16_t ax, ay, az, gx, gy, gz;
+    for (int i = 0; i < 1000; i++) {
+        mpuRead(ax, ay, az, gx, gy, gz);
+        sum += gx;
+        delay(3);
+    }
+    gyroOffset = (sum / 1000.0f) / GYRO_SENS;
+    Serial.println("Calibration complete.");
+}
+
+// ================================================================
+// Motor Controls  (ESP32 Arduino Core v3.x API)
+// ================================================================
+void motorsStop() {
+    ledcWrite(PIN_ENA, 0);  ledcWrite(PIN_ENB, 0);
+    digitalWrite(PIN_IN1, LOW);  digitalWrite(PIN_IN2, LOW);
+    digitalWrite(PIN_IN3, LOW);  digitalWrite(PIN_IN4, LOW);
+}
+
+void motorsInit() {
+    pinMode(PIN_IN1, OUTPUT); pinMode(PIN_IN2, OUTPUT);
+    pinMode(PIN_IN3, OUTPUT); pinMode(PIN_IN4, OUTPUT);
+    ledcAttach(PIN_ENA, 20000, 8);
+    ledcAttach(PIN_ENB, 20000, 8);
+    motorsStop();
+}
+
+void setMotors(float uL, float uR) {
+    int pwmL = (int)constrain(fabsf(uL), 0, MAX_PWM);
+    int pwmR = (int)constrain(fabsf(uR), 0, MAX_PWM);
+    // Left motor direction
+    digitalWrite(PIN_IN1, uL > 0 ? LOW  : HIGH);
+    digitalWrite(PIN_IN2, uL > 0 ? HIGH : LOW);
+    // Right motor direction
+    digitalWrite(PIN_IN3, uR > 0 ? LOW  : HIGH);
+    digitalWrite(PIN_IN4, uR > 0 ? HIGH : LOW);
+    ledcWrite(PIN_ENA, pwmL);
+    ledcWrite(PIN_ENB, pwmR);
+}
+
+// ================================================================
+// Setup
+// ================================================================
+void setup() {
+    Serial.begin(115200);
+    delay(500);
+    Serial.println("\n--- Initialising Balancing System ---");
+
+    motorsInit();
+    Wire.begin(21, 22);
+    Wire.setClock(400000);
+
+    // Verify MPU6050 on I2C bus
+    Wire.beginTransmission(MPU_ADDR);
+    if (Wire.endTransmission() != 0) {
+        Serial.println("ERROR: MPU6050 not found! Halted.");
+        while (1) delay(500);
+    }
+
+    mpuInit();
+    calibrateGyro();
+
+    WiFi.softAP(ssid, password);
+    Serial.printf("AP live at: http://%s\n",
+                  WiFi.softAPIP().toString().c_str());
+    server.on("/",       handleRoot);
+    server.on("/update", handleUpdate);
+    server.begin();
+
+    // Warm up complementary filter
+    int16_t ax, ay, az, gx, gy, gz;
+    for (int i = 0; i < 200; i++) {
+        mpuRead(ax, ay, az, gx, gy, gz);
+        float accelAngle = atan2f(ax/ACCEL_SENS, az/ACCEL_SENS) * 180.0f / PI;
+        angle = 0.5f * angle + 0.5f * accelAngle;
+        delay(5);
+    }
+
+    Serial.println("Place robot upright. Starting in 3 s...");
+    delay(3000);
+    lastTime = micros();
+    fallen   = false;
+}
+
+// ================================================================
+// Main Control Loop
+// ================================================================
+void loop() {
+    server.handleClient();
+
+    unsigned long now = micros();
+    float dt = (now - lastTime) / 1e6f;
+    if (dt <= 0.0f || dt > 0.05f) dt = 0.005f;
+
+    // --- Read IMU ---
+    int16_t ax, ay, az, gx, gy, gz;
+    mpuRead(ax, ay, az, gx, gy, gz);
+    float gyroX     = (gx / GYRO_SENS) - gyroOffset;
+    float accelAngle = atan2f(ax/ACCEL_SENS, az/ACCEL_SENS) * 180.0f / PI;
+
+    // Complementary filter fusion
+    angle = ALPHA * (angle + gyroX * dt) + (1.0f - ALPHA) * accelAngle;
+
+    // --- Fall detection ---
+    if (fabsf(angle) > FALL_ANGLE) {
+        motorsStop();
+        errorSum = lastError = 0.0f;
+        fallen   = true;
+        while ((micros() - now) < 5000) yield();
+        lastTime = now;
+        return;
+    }
+    if (fallen) { fallen = false; errorSum = lastError = 0.0f; }
+
+    // --- PID Engine ---
+    float error = BASE_SETPOINT - angle;
+    if (fabsf(error) > 0.1f) {
+        errorSum += error * dt;
+        errorSum  = constrain(errorSum, -25.0f, 25.0f);
+    } else {
+        errorSum = 0.0f;
+    }
+    float dError = (error - lastError) / dt;
+    lastError    = error;
+    float u      = Kp*error + Ki*errorSum + Kd*dError;
+
+    // --- Print PID Constants & Variables ---
+    // Prints roughly every 100ms so it doesn't cause loop lag
+    static unsigned long lastPrintTime = 0;
+    if (millis() - lastPrintTime >= 100) {
+        lastPrintTime = millis();
+        Serial.print("Kp: "); Serial.print(Kp, 4);
+        Serial.print(" | Ki: "); Serial.print(Ki, 4);
+        Serial.print(" | Kd: "); Serial.print(Kd, 4);
+        Serial.print(" -> Error: "); Serial.print(error, 2);
+        Serial.print(" | Output: "); Serial.println(u, 2);
+    }
+
+    setMotors(u, u);
+
+    while ((micros() - now) < 5000) yield();
+    lastTime = now;
+}
